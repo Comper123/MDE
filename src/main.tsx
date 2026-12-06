@@ -1,16 +1,21 @@
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Compartment, EditorState } from '@codemirror/state'
-import { EditorView } from '@codemirror/view'
+import { Compartment, EditorState, Prec } from '@codemirror/state'
+import { EditorView, keymap } from '@codemirror/view'
+import type { Command } from '@codemirror/view'
+import { redo, redoDepth, undo, undoDepth } from '@codemirror/commands'
 import { basicSetup } from 'codemirror'
 import { markdown } from '@codemirror/lang-markdown'
+import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
+import { tags } from '@lezer/highlight'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { confirm as nativeConfirm } from '@tauri-apps/plugin-dialog'
-import { AlignLeft, ArrowDownToLine, BookOpen, Columns2, FilePlus2, FileText, FolderOpen, Hash, Moon, PanelLeft, Plus, Sun, X } from 'lucide-react'
+import { AlignLeft, Bold, BookOpen, Code, Columns2, FilePlus2, FileText, FolderOpen, Italic, Link2, Moon, PanelLeft, Plus, Redo2, Save, SaveAll, Sun, Undo2, X } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { bulletList, codeBlock, heading, insertLink, numberedList, quote, separator, table, taskList, wrapInline } from './markdown-actions'
 import './style.css'
 
 type FileData = { name: string; path: string | null; text: string }
@@ -18,60 +23,114 @@ type Document = FileData & { id: string; saved: string }
 type Mode = 'edit' | 'split' | 'preview'
 const desktop = isTauri()
 const welcome = [
-  '# Добро пожаловать в MDE',
+  '# Быстрый старт',
   '',
-  'Место для черновиков, заметок и идей. Пишите слева и смотрите, как будет выглядеть документ, справа.',
+  'Откройте свой Markdown-файл или попробуйте отредактировать этот.',
   '',
-  '## Первые шаги',
+  '## Горячие клавиши',
   '',
-  '- **Откройте** свой файл через Ctrl+O.',
-  '- **Создайте** новую вкладку через Ctrl+N.',
-  '- **Сохраните** документ через Ctrl+S.',
-  '',
-  '> Переключайтесь между исходником и чтением в верхней панели.',
-  '',
-  '## Пример',
-  '',
-  '- [x] Открыть редактор',
-  '- [ ] Записать новую идею',
+  '- `Ctrl+O` — открыть файл',
+  '- `Ctrl+N` — новый документ',
+  '- `Ctrl+S` — сохранить',
 ].join('\n')
 const initial: Document = { id: 'welcome', name: 'Начало.md', path: null, text: welcome, saved: welcome }
 const editorTheme = (dark: boolean) => EditorView.theme({}, { dark })
+const markdownHighlighting = syntaxHighlighting(HighlightStyle.define([
+  { tag: tags.heading, color: 'var(--syntax-heading)', fontWeight: '600' },
+  { tag: [tags.processingInstruction, tags.quote, tags.list], color: 'var(--syntax-mark)' },
+  { tag: tags.monospace, color: 'var(--syntax-code)' },
+  { tag: [tags.link, tags.url], color: 'var(--accent)' },
+  { tag: tags.strong, fontWeight: '650' },
+  { tag: tags.emphasis, fontStyle: 'italic' },
+  { tag: tags.strikethrough, textDecoration: 'line-through' },
+]))
 const dirty = (document: Document) => document.text !== document.saved
+const themeSlot = new Compartment()
+const listenerSlot = new Compartment()
+const bold = wrapInline('**')
+const italic = wrapInline('_')
+const inlineCode = wrapInline('`')
+const blockCommands: Record<string, [string, Command]> = {
+  h1: ['Заголовок 1', heading(1)],
+  h2: ['Заголовок 2', heading(2)],
+  h3: ['Заголовок 3', heading(3)],
+  list: ['Маркированный список', bulletList],
+  numbered: ['Нумерованный список', numberedList],
+  tasks: ['Список задач', taskList],
+  quote: ['Цитата', quote],
+  code: ['Блок кода', codeBlock],
+  table: ['Таблица', table],
+  divider: ['Разделитель', separator],
+}
 
-function Editor({ document, dark, onChange }: {
+function Editor({ document, dark, editorStates, onChange }: {
   document: Document
   dark: boolean
+  editorStates: Map<string, EditorState>
   onChange: (id: string, text: string) => void
 }) {
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
-  const theme = useRef(new Compartment())
+  const [history, setHistory] = useState(0)
   const change = useRef(onChange)
   change.current = onChange
   useEffect(() => {
-    const instance = new EditorView({
-      state: EditorState.create({
-        doc: document.text,
-        extensions: [
-          EditorState.lineSeparator.of(document.text.includes('\r\n') ? '\r\n' : '\n'),
-          basicSetup, markdown(), EditorView.lineWrapping,
-          theme.current.of(editorTheme(dark)),
-          EditorView.contentAttributes.of({ 'aria-label': 'Текст Markdown' }),
-          EditorView.updateListener.of(update => {
-            if (update.docChanged) change.current(document.id, update.state.sliceDoc())
-          }),
-        ],
-      }),
-      parent: host.current!,
+    const state = editorStates.get(document.id) ?? EditorState.create({
+      doc: document.text,
+      extensions: [
+        EditorState.lineSeparator.of(document.text.includes('\r\n') ? '\r\n' : '\n'),
+        basicSetup, markdown(), markdownHighlighting, EditorView.lineWrapping,
+        themeSlot.of(editorTheme(dark)),
+        listenerSlot.of([]),
+        EditorView.contentAttributes.of({ 'aria-label': 'Текст Markdown' }),
+        Prec.highest(keymap.of([
+          { key: 'Mod-b', run: bold, preventDefault: true },
+          { key: 'Mod-i', run: italic, preventDefault: true },
+          { key: 'Mod-k', run: insertLink, preventDefault: true },
+        ])),
+      ],
     })
+    const instance = new EditorView({ state, parent: host.current! })
+    instance.dispatch({ effects: listenerSlot.reconfigure(EditorView.updateListener.of(update => {
+      editorStates.set(document.id, update.state)
+      setHistory(Number(undoDepth(update.state) > 0) + 2 * Number(redoDepth(update.state) > 0))
+      if (update.docChanged) change.current(document.id, update.state.sliceDoc())
+    })) })
     view.current = instance
     return () => { instance.destroy(); view.current = null }
   }, [document.id])
   useEffect(() => {
-    view.current?.dispatch({ effects: theme.current.reconfigure(editorTheme(dark)) })
+    view.current?.dispatch({ effects: themeSlot.reconfigure(editorTheme(dark)) })
   }, [dark])
-  return <div className="editor-host" ref={host} />
+
+  function run(command: Command) {
+    if (!view.current) return
+    command(view.current)
+    view.current.focus()
+  }
+
+  return <>
+    <div className="format-bar pane-label" role="group" aria-label="Форматирование Markdown">
+      <div className="format-group">
+        <button className="icon" aria-label="Отменить" title="Отменить (Ctrl+Z)" disabled={!(history & 1)} onClick={() => run(undo)}><Undo2 size={15} /></button>
+        <button className="icon" aria-label="Повторить" title="Повторить (Ctrl+Y)" disabled={!(history & 2)} onClick={() => run(redo)}><Redo2 size={15} /></button>
+      </div>
+      <div className="format-group">
+        <button className="icon" aria-label="Жирный" title="Жирный (Ctrl+B)" onClick={() => run(bold)}><Bold size={15} /></button>
+        <button className="icon" aria-label="Курсив" title="Курсив (Ctrl+I)" onClick={() => run(italic)}><Italic size={15} /></button>
+        <button className="icon" aria-label="Ссылка" title="Ссылка (Ctrl+K)" onClick={() => run(insertLink)}><Link2 size={15} /></button>
+        <button className="icon" aria-label="Код в строке" title="Код в строке" onClick={() => run(inlineCode)}><Code size={15} /></button>
+      </div>
+      <select aria-label="Вставить элемент Markdown" value="" onChange={event => {
+        const command = blockCommands[event.currentTarget.value]?.[1]
+        if (command) run(command)
+      }}>
+        <option value="" disabled>Вставить…</option>
+        {Object.entries(blockCommands).map(([id, [label]]) => <option key={id} value={id}>{label}</option>)}
+      </select>
+    </div>
+    <div className="editor-host" ref={host} />
+  </>
 }
 
 async function ask(message: string) {
@@ -87,6 +146,7 @@ function App() {
   const [sidebar, setSidebar] = useState(true)
   const [error, showError] = useState('')
   const saving = useRef(new Set<string>())
+  const editorStates = useRef(new Map<string, EditorState>())
   const fileInput = useRef<HTMLInputElement>(null)
   const active = documents.find(document => document.id === selected) ?? documents[0]
 
@@ -150,6 +210,7 @@ function App() {
     const current = documentsRef.current
     const index = current.findIndex(item => item.id === document.id)
     const remaining = current.filter(item => item.id !== document.id)
+    editorStates.current.delete(document.id)
     update(() => remaining)
     if (selected === document.id) select(remaining[Math.max(0, index - 1)]?.id ?? '')
   }
@@ -215,30 +276,35 @@ function App() {
         for (const file of files) add({ name: file.name, text: await file.text(), path: null })
       })().catch(report)
     }} />
-    {sidebar && <aside className="sidebar">
-      <div className="brand"><span className="mark"><Hash size={21} /></span><strong>MDE</strong></div>
-      <button className="open" onClick={() => void open().catch(report)}><FolderOpen size={17} /> Открыть файл <kbd>Ctrl O</kbd></button>
-      <div className="files-label">Документы <button className="icon" aria-label="Новый документ" title="Новый документ (Ctrl+N)" onClick={create}><Plus size={16} /></button></div>
-      <nav aria-label="Документы">
-        {documents.map(document => <button key={document.id} className={'file ' + (document.id === active?.id ? 'current' : '')}
-          onClick={() => select(document.id)}><FileText size={15} /><span>{document.name}</span>{dirty(document) && <i aria-label="Есть изменения" />}</button>)}
-      </nav>
-      <button className="theme" onClick={() => setDark(!dark)}>{dark ? <Sun size={17} /> : <Moon size={17} />}{dark ? 'Светлая тема' : 'Тёмная тема'}</button>
-    </aside>}
-    <main className="workspace">
-      <header className="toolbar">
-        <button className="icon" title="Документы" aria-label="Показать или скрыть документы" aria-expanded={sidebar} onClick={() => setSidebar(!sidebar)}><PanelLeft size={18} /></button>
-        {!sidebar && <button className="icon" title="Открыть файл" aria-label="Открыть файл" onClick={() => void open().catch(report)}><FolderOpen size={18} /></button>}
-        <div className="modes" aria-label="Режим просмотра">
-          {([['edit', AlignLeft, 'Текст'], ['split', Columns2, 'Разделить'], ['preview', BookOpen, 'Чтение']] as const).map(([value, Icon, label]) =>
-            <button key={value} aria-label={label} title={label} aria-pressed={mode === value} className={mode === value ? 'chosen' : ''} onClick={() => setMode(value)}><Icon size={15} /><span>{label}</span></button>)}
-        </div>
-        <button className="save secondary" disabled={!active} onClick={() => active && void save(active, true).catch(report)}>Сохранить как</button>
-        <button className="save" disabled={!active} title="Сохранить (Ctrl+S)" onClick={() => active && void save(active).catch(report)}><ArrowDownToLine size={15} /> Сохранить</button>
-      </header>
+    <header className="toolbar">
+      <span className="brand">MDE</span>
+      <div className="toolbar-group">
+        <button className="icon" title="Боковая панель" aria-label="Показать или скрыть документы" aria-expanded={sidebar} onClick={() => setSidebar(!sidebar)}><PanelLeft size={16} /></button>
+        <button className="action" aria-label="Открыть файл" title="Открыть файл (Ctrl+O)" onClick={() => void open().catch(report)}><FolderOpen size={16} /><span>Открыть</span></button>
+        <button className="icon" aria-label="Новый документ" title="Новый документ (Ctrl+N)" onClick={create}><FilePlus2 size={16} /></button>
+      </div>
+      <div className="modes toolbar-group" role="group" aria-label="Режим просмотра">
+        {([['edit', AlignLeft, 'Текст'], ['split', Columns2, 'Разделить'], ['preview', BookOpen, 'Чтение']] as const).map(([value, Icon, label]) =>
+          <button key={value} aria-label={label} title={label} aria-pressed={mode === value} onClick={() => setMode(value)}><Icon size={15} /><span>{label}</span></button>)}
+      </div>
+      <div className="toolbar-group">
+        <button className="action" aria-label="Сохранить" disabled={!active} title="Сохранить (Ctrl+S)" onClick={() => active && void save(active).catch(report)}><Save size={16} /><span>Сохранить</span></button>
+        <button className="icon" aria-label="Сохранить как" disabled={!active} title="Сохранить как (Ctrl+Shift+S)" onClick={() => active && void save(active, true).catch(report)}><SaveAll size={16} /></button>
+      </div>
+      <button className="icon theme" aria-label={dark ? 'Светлая тема' : 'Тёмная тема'} title={dark ? 'Светлая тема' : 'Тёмная тема'} onClick={() => setDark(!dark)}>{dark ? <Sun size={16} /> : <Moon size={16} />}</button>
+    </header>
+    <div className="workbench">
+      {sidebar && <aside className="sidebar">
+        <div className="files-label">Открытые документы</div>
+        <nav aria-label="Документы">
+          {documents.map(document => <button key={document.id} className={'file ' + (document.id === active?.id ? 'current' : '')}
+            aria-current={document.id === active?.id ? 'true' : undefined} title={document.name} onClick={() => select(document.id)}><FileText size={15} /><span>{document.name}</span>{dirty(document) && <i aria-label="Есть изменения" />}</button>)}
+        </nav>
+      </aside>}
+      <main className="workspace">
       <div className="tabs" aria-label="Вкладки">
         {documents.map(document => <div className={'tab ' + (document.id === active?.id ? 'current' : '')} key={document.id}>
-          <button aria-pressed={document.id === active?.id} onClick={() => select(document.id)}><FileText size={14} /><span>{document.name}</span>{dirty(document) && <i aria-label="Есть изменения" />}</button>
+          <button aria-pressed={document.id === active?.id} title={document.name} onClick={() => select(document.id)}><FileText size={14} /><span>{document.name}</span>{dirty(document) && <i aria-label="Есть изменения" />}</button>
           <button className="close" aria-label={`Закрыть ${document.name}`} onClick={() => void close(document).catch(report)}><X size={14} /></button>
         </div>)}
         <button className="icon add" title="Новая вкладка" aria-label="Новая вкладка" onClick={create}><Plus size={16} /></button>
@@ -246,8 +312,7 @@ function App() {
       {error && <div role="alert" className="error"><span>{error}</span><button className="icon" aria-label="Закрыть сообщение" onClick={() => showError('')}><X size={16} /></button></div>}
       {active ? <div className={'panes ' + mode}>
         <section className="pane editor-pane" hidden={mode === 'preview'} aria-label="Редактор">
-          <div className="pane-label"><AlignLeft size={14} /> Исходник</div>
-          <Editor key={active.id} document={active} dark={dark} onChange={(id, text) =>
+          <Editor key={active.id} document={active} dark={dark} editorStates={editorStates.current} onChange={(id, text) =>
             update(current => current.map(document => document.id === id ? { ...document, text } : document))} />
         </section>
         {mode !== 'edit' && <section className="pane preview-pane" aria-label="Предпросмотр">
@@ -260,12 +325,15 @@ function App() {
           </article></div>
         </section>}
       </div> : <div className="empty"><FileText size={34} /><p>Нет открытых документов</p><button className="save" onClick={create}><FilePlus2 size={16} /> Новый документ</button></div>}
-      <footer className="status">
-        <span>Markdown</span><span>UTF-8</span>
-        {active && <><span>{active.text.trim() ? active.text.trim().split(/\s+/u).length : 0} слов</span>
-          <span className="file-status"><i className={dirty(active) ? 'unsaved' : ''} />{dirty(active) ? 'Есть изменения' : active.path ? 'Сохранено' : 'Черновик'}</span></>}
-      </footer>
-    </main>
+      </main>
+    </div>
+    <footer className="status">
+      {active && <span className="file-status"><i className={dirty(active) ? 'unsaved' : ''} />{dirty(active) ? 'Есть изменения' : active.path ? 'Сохранено' : 'Черновик'}</span>}
+      <div className="file-details">
+        {active && <span>Слов: {active.text.trim() ? active.text.trim().split(/\s+/u).length : 0}</span>}
+        <span>UTF-8</span><span>Markdown</span>
+      </div>
+    </footer>
   </div>
 }
 

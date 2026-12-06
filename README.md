@@ -23,3 +23,6 @@ npm run tauri -- build
 | Ctrl+S | Сохранить |
 | Ctrl+Shift+S | Сохранить как |
 | Ctrl+F | Найти в редакторе |
+| Ctrl+B | Жирный |
+| Ctrl+I | Курсив |
+| Ctrl+K | Вставить ссылку |
