@@ -112,17 +112,11 @@ button svg { flex: none; }
   border-bottom: 1px solid var(--line); color: var(--muted); font-size: 11px;
 }
 .format-bar {
-  height: 29px; flex: none; gap: 5px; padding: 0 6px; overflow: auto hidden;
-  scrollbar-width: none;
+  flex: none; flex-wrap: wrap; gap: 2px 5px; padding: 2px 6px;
 }
 .format-group { display: flex; gap: 1px; align-items: center; flex: none; }
 .format-group + .format-group { border-left: 1px solid var(--line); padding-left: 5px; }
 .format-bar .icon { min-width: 24px; height: 24px; padding: 0 4px; }
-.format-bar select {
-  width: 88px; height: 23px; flex: none; padding: 0 2px 0 5px; border: 1px solid var(--line);
-  border-radius: 3px; background: var(--chrome); color: var(--text); font: inherit;
-}
-.format-bar select:focus-visible { outline: 1px solid var(--accent); }
 .editor-host, .preview-scroll { flex: 1; min-height: 0; }
 .editor-host .cm-editor { height: 100%; }
 .editor-host .cm-editor.cm-focused { outline: none; }

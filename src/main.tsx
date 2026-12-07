@@ -12,7 +12,11 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { confirm as nativeConfirm } from '@tauri-apps/plugin-dialog'
-import { AlignLeft, Bold, BookOpen, Code, Columns2, FilePlus2, FileText, FolderOpen, Italic, Link2, Moon, PanelLeft, Plus, Redo2, Save, SaveAll, Sun, Undo2, X } from 'lucide-react'
+import {
+  AlignLeft, Bold, BookOpen, Code, Columns2, FilePlus2, FileText, FolderOpen,
+  Heading1, Heading2, Heading3, Italic, Link2, List, ListChecks, ListOrdered,
+  Minus, Moon, PanelLeft, Plus, Quote, Redo2, Save, SaveAll, SquareCode, Sun, Table2, Undo2, X,
+} from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { bulletList, codeBlock, heading, insertLink, numberedList, quote, separator, table, taskList, wrapInline } from './markdown-actions'
@@ -50,18 +54,24 @@ const listenerSlot = new Compartment()
 const bold = wrapInline('**')
 const italic = wrapInline('_')
 const inlineCode = wrapInline('`')
-const blockCommands: Record<string, [string, Command]> = {
-  h1: ['Заголовок 1', heading(1)],
-  h2: ['Заголовок 2', heading(2)],
-  h3: ['Заголовок 3', heading(3)],
-  list: ['Маркированный список', bulletList],
-  numbered: ['Нумерованный список', numberedList],
-  tasks: ['Список задач', taskList],
-  quote: ['Цитата', quote],
-  code: ['Блок кода', codeBlock],
-  table: ['Таблица', table],
-  divider: ['Разделитель', separator],
-}
+const blockCommandGroups = [
+  [
+    ['Заголовок 1', Heading1, heading(1)],
+    ['Заголовок 2', Heading2, heading(2)],
+    ['Заголовок 3', Heading3, heading(3)],
+  ],
+  [
+    ['Маркированный список', List, bulletList],
+    ['Нумерованный список', ListOrdered, numberedList],
+    ['Список задач', ListChecks, taskList],
+  ],
+  [
+    ['Цитата', Quote, quote],
+    ['Блок кода', SquareCode, codeBlock],
+    ['Таблица', Table2, table],
+    ['Разделитель', Minus, separator],
+  ],
+] as const
 
 function Editor({ document, dark, editorStates, onChange }: {
   document: Document
@@ -121,13 +131,15 @@ function Editor({ document, dark, editorStates, onChange }: {
         <button className="icon" aria-label="Ссылка" title="Ссылка (Ctrl+K)" onClick={() => run(insertLink)}><Link2 size={15} /></button>
         <button className="icon" aria-label="Код в строке" title="Код в строке" onClick={() => run(inlineCode)}><Code size={15} /></button>
       </div>
-      <select aria-label="Вставить элемент Markdown" value="" onChange={event => {
-        const command = blockCommands[event.currentTarget.value]?.[1]
-        if (command) run(command)
-      }}>
-        <option value="" disabled>Вставить…</option>
-        {Object.entries(blockCommands).map(([id, [label]]) => <option key={id} value={id}>{label}</option>)}
-      </select>
+      {blockCommandGroups.map(group => (
+        <div className="format-group" key={group[0][0]}>
+          {group.map(([label, Icon, command]) => (
+            <button key={label} type="button" className="icon" aria-label={label} title={label} onClick={() => run(command)}>
+              <Icon size={15} />
+            </button>
+          ))}
+        </div>
+      ))}
     </div>
     <div className="editor-host" ref={host} />
   </>
@@ -248,8 +260,22 @@ function App() {
   }, [])
 
   useEffect(() => {
-    localStorage.setItem('mde-theme', dark ? 'dark' : 'light')
-    window.document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+    const theme = dark ? 'dark' : 'light'
+    localStorage.setItem('mde-theme', theme)
+    const root = window.document.documentElement
+    root.dataset.theme = theme
+    if (!desktop) return
+
+    const forcedColors = window.matchMedia('(forced-colors: active)')
+    function syncWindowTheme() {
+      const palette = getComputedStyle(root)
+      const colors = forcedColors.matches ? null : ['--chrome', '--muted'].map(token =>
+        Number.parseInt(palette.getPropertyValue(token).trim().slice(1), 16))
+      void invoke('set_window_theme', { dark, colors }).catch(console.error)
+    }
+    syncWindowTheme()
+    forcedColors.addEventListener('change', syncWindowTheme)
+    return () => forcedColors.removeEventListener('change', syncWindowTheme)
   }, [dark])
 
   useEffect(() => {

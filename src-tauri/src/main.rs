@@ -162,6 +162,49 @@ fn write_document(
     })
 }
 
+#[tauri::command]
+fn set_window_theme(
+    window: tauri::WebviewWindow,
+    dark: bool,
+    colors: Option<[u32; 2]>,
+) -> Result<(), String> {
+    window
+        .set_theme(colors.map(|_| {
+            if dark {
+                tauri::Theme::Dark
+            } else {
+                tauri::Theme::Light
+            }
+        }))
+        .map_err(file_error)?;
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+        };
+
+        let target = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let Ok(hwnd) = target.hwnd() else { return };
+                let [background, text] = colors
+                    .map(|rgb| rgb.map(|color| (color & 0x00ff_ffff).swap_bytes() >> 8))
+                    .unwrap_or([u32::MAX; 2]);
+                for (attribute, color) in
+                    [(DWMWA_CAPTION_COLOR, background), (DWMWA_TEXT_COLOR, text)]
+                {
+                    // Custom caption colors require Windows 11. Older versions keep the native theme.
+                    let _ = unsafe {
+                        DwmSetWindowAttribute(hwnd, attribute, (&color as *const u32).cast(), 4)
+                    };
+                }
+            })
+            .map_err(file_error)?;
+    }
+    Ok(())
+}
+
 fn main() {
     let files = Files::default();
     if let Ok(cwd) = std::env::current_dir() {
@@ -187,7 +230,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             take_open_requests,
             open_document,
-            save_document
+            save_document,
+            set_window_theme
         ])
         .run(tauri::generate_context!())
         .expect("failed to run MDE");
