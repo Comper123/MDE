@@ -1,0 +1,37 @@
+.export-document {
+  --code-keyword: #8250df;
+  --code-string: #116329;
+  --code-number: #0550ae;
+  --code-title: #953800;
+  --code-comment: #59636e;
+  --code-deletion: #a40e26;
+  box-sizing: border-box;
+  max-width: 780px;
+  margin: 32px auto;
+  padding: 0 24px;
+  color: #24292f;
+  background: white;
+  font: 16px/1.6 "Segoe UI", Arial, sans-serif;
+  overflow-wrap: anywhere;
+}
+.export-document > :first-child { margin-top: 0; }
+.export-document h1, .export-document h2, .export-document h3 { line-height: 1.25; }
+.export-document h1, .export-document h2 { padding-bottom: .25em; border-bottom: 1px solid #d8dee4; }
+.export-document a { color: #0550ae; }
+.export-document blockquote { margin-left: 0; padding-left: 16px; color: #59636e; border-left: 3px solid #d8dee4; }
+.export-document pre, .export-document :not(pre) > code { background: #f2f5f8; border-radius: 4px; }
+.export-document pre { padding: 12px; overflow: auto; }
+.export-document code { font-family: "Cascadia Mono", Consolas, monospace; font-size: .9em; }
+.export-document :not(pre) > code { padding: .1em .3em; }
+.export-document table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.export-document td, .export-document th { border: 1px solid #d8dee4; padding: 5px 8px; }
+.export-document .task-list-item { list-style-type: none; }
+.export-document hr { border: 0; border-top: 1px solid #d8dee4; }
+
+@page { size: A4; margin: 16mm; }
+@media print {
+  .export-document { width: auto; max-width: none; margin: 0; padding: 0; font-size: 11pt; }
+  .export-document h1, .export-document h2, .export-document h3 { break-after: avoid; }
+  .export-document tr { break-inside: avoid; }
+  .export-document pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+}

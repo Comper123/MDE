@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { flushSync } from 'react-dom'
 import { Compartment, EditorState, Prec } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
 import type { Command } from '@codemirror/view'
 import { redo, redoDepth, undo, undoDepth } from '@codemirror/commands'
 import { basicSetup } from 'codemirror'
 import { markdown } from '@codemirror/lang-markdown'
+import { languages } from '@codemirror/language-data'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -13,18 +15,20 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { confirm as nativeConfirm } from '@tauri-apps/plugin-dialog'
 import {
-  AlignLeft, Bold, BookOpen, Code, Columns2, FilePlus2, FileText, FolderOpen,
+  AlignLeft, Bold, BookOpen, Code, Columns2, Download, FilePlus2, FileText, FolderOpen,
   Heading1, Heading2, Heading3, Italic, Link2, List, ListChecks, ListOrdered,
   Minus, Moon, PanelLeft, Plus, Quote, Redo2, Save, SaveAll, SquareCode, Sun, Table2, Undo2, X,
 } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import { htmlDocument, MarkdownContent, plainText } from './markdown-content'
 import { bulletList, codeBlock, heading, insertLink, numberedList, quote, separator, table, taskList, wrapInline } from './markdown-actions'
 import './style.css'
+import './code-colors.css'
+import './export.css'
 
 type FileData = { name: string; path: string | null; text: string }
 type Document = FileData & { id: string; saved: string }
 type Mode = 'edit' | 'split' | 'preview'
+type ExportFormat = 'html' | 'txt' | 'pdf'
 const desktop = isTauri()
 const welcome = [
   '# Быстрый старт',
@@ -47,6 +51,11 @@ const markdownHighlighting = syntaxHighlighting(HighlightStyle.define([
   { tag: tags.strong, fontWeight: '650' },
   { tag: tags.emphasis, fontStyle: 'italic' },
   { tag: tags.strikethrough, textDecoration: 'line-through' },
+  { tag: [tags.keyword, tags.bool, tags.null], color: 'var(--code-keyword)' },
+  { tag: [tags.string, tags.regexp], color: 'var(--code-string)' },
+  { tag: [tags.number, tags.atom], color: 'var(--code-number)' },
+  { tag: [tags.function(tags.variableName), tags.typeName, tags.className], color: 'var(--code-title)' },
+  { tag: tags.comment, color: 'var(--code-comment)', fontStyle: 'italic' },
 ]))
 const dirty = (document: Document) => document.text !== document.saved
 const themeSlot = new Compartment()
@@ -89,7 +98,7 @@ function Editor({ document, dark, editorStates, onChange }: {
       doc: document.text,
       extensions: [
         EditorState.lineSeparator.of(document.text.includes('\r\n') ? '\r\n' : '\n'),
-        basicSetup, markdown(), markdownHighlighting, EditorView.lineWrapping,
+        basicSetup, markdown({ codeLanguages: languages }), markdownHighlighting, EditorView.lineWrapping,
         themeSlot.of(editorTheme(dark)),
         listenerSlot.of([]),
         EditorView.contentAttributes.of({ 'aria-label': 'Текст Markdown' }),
@@ -149,6 +158,15 @@ async function ask(message: string) {
   return desktop ? nativeConfirm(message, { title: 'MDE', kind: 'warning' }) : window.confirm(message)
 }
 
+function download(name: string, contents: string, mime: string) {
+  const url = URL.createObjectURL(new Blob([contents], { type: mime }))
+  const link = window.document.createElement('a')
+  link.href = url
+  link.download = name
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 function App() {
   const [documents, setDocuments] = useState([initial])
   const documentsRef = useRef(documents)
@@ -157,6 +175,9 @@ function App() {
   const [dark, setDark] = useState(() => localStorage.getItem('mde-theme') !== 'light')
   const [sidebar, setSidebar] = useState(true)
   const [error, showError] = useState('')
+  const [exporting, setExporting] = useState(false)
+  const [printText, setPrintText] = useState<string | null>(null)
+  const exportMenu = useRef<HTMLDetailsElement>(null)
   const saving = useRef(new Set<string>())
   const editorStates = useRef(new Map<string, EditorState>())
   const fileInput = useRef<HTMLInputElement>(null)
@@ -203,15 +224,39 @@ function App() {
             ? { ...item, name: file.name, path: file.path, saved: file.text } : item))
         }
       } else {
-        const url = URL.createObjectURL(new Blob([document.text], { type: 'text/markdown' }))
-        const link = window.document.createElement('a')
-        link.href = url
-        link.download = document.name
-        link.click()
-        setTimeout(() => URL.revokeObjectURL(url), 1000)
+        download(document.name, document.text, 'text/markdown;charset=utf-8')
       }
     } finally {
       saving.current.delete(document.id)
+    }
+  }
+
+  async function exportDocument(document: Document, format: ExportFormat) {
+    if (exportMenu.current) exportMenu.current.open = false
+    setExporting(true)
+    showError('')
+    const title = document.name.replace(/\.(?:md|markdown)$/i, '') || 'Документ'
+    const name = `${title}.${format}`
+    try {
+      if (format === 'pdf') {
+        flushSync(() => setPrintText(document.text))
+        if (desktop) {
+          await invoke('export_pdf', { name })
+        } else {
+          window.print()
+        }
+        return
+      }
+
+      const text = format === 'html' ? htmlDocument(title, document.text) : plainText(document.text)
+      if (desktop) {
+        await invoke('export_text', { name, text, format })
+      } else {
+        download(name, text, format === 'html' ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8')
+      }
+    } finally {
+      setPrintText(null)
+      setExporting(false)
     }
   }
 
@@ -294,7 +339,7 @@ function App() {
     return () => window.removeEventListener('keydown', shortcut)
   })
 
-  return <div className="app">
+  return <><div className="app">
     <input hidden ref={fileInput} type="file" accept=".md,.markdown" multiple onChange={event => {
       const files = Array.from(event.currentTarget.files ?? [])
       event.currentTarget.value = ''
@@ -316,6 +361,18 @@ function App() {
       <div className="toolbar-group">
         <button className="action" aria-label="Сохранить" disabled={!active} title="Сохранить (Ctrl+S)" onClick={() => active && void save(active).catch(report)}><Save size={16} /><span>Сохранить</span></button>
         <button className="icon" aria-label="Сохранить как" disabled={!active} title="Сохранить как (Ctrl+Shift+S)" onClick={() => active && void save(active, true).catch(report)}><SaveAll size={16} /></button>
+        {active && <details ref={exportMenu} className="export-menu" onKeyDown={event => {
+          if (event.key === 'Escape' && event.currentTarget.open) {
+            event.currentTarget.open = false
+            event.currentTarget.querySelector('summary')?.focus()
+          }
+        }}>
+          <summary className="icon" title="Экспорт документа" aria-label="Экспорт документа"><Download size={16} /></summary>
+          <div className="export-options">
+            {([['html', 'Веб-страница (.html)'], ['txt', 'Обычный текст (.txt)'], ['pdf', 'Документ PDF (.pdf)']] as const).map(([format, label]) =>
+              <button type="button" key={format} disabled={exporting} onClick={() => void exportDocument(active, format).catch(report)}>{label}</button>)}
+          </div>
+        </details>}
       </div>
       <button className="icon theme" aria-label={dark ? 'Светлая тема' : 'Тёмная тема'} title={dark ? 'Светлая тема' : 'Тёмная тема'} onClick={() => setDark(!dark)}>{dark ? <Sun size={16} /> : <Moon size={16} />}</button>
     </header>
@@ -344,10 +401,7 @@ function App() {
         {mode !== 'edit' && <section className="pane preview-pane" aria-label="Предпросмотр">
           <div className="pane-label"><BookOpen size={14} /> Предпросмотр</div>
           <div className="preview-scroll"><article className="prose">
-            {active.text.trim() ? <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{
-              a: ({ children, href }) => <span className="markdown-link" title={href}>{children}</span>,
-              img: ({ alt }) => <span className="image-placeholder">{alt || 'Изображение'}</span>,
-            }}>{active.text}</ReactMarkdown> : <p className="placeholder">Начните писать, и здесь появится предпросмотр.</p>}
+            {active.text.trim() ? <MarkdownContent text={active.text} /> : <p className="placeholder">Начните писать, и здесь появится предпросмотр.</p>}
           </article></div>
         </section>}
       </div> : <div className="empty"><FileText size={34} /><p>Нет открытых документов</p><button className="save" onClick={create}><FilePlus2 size={16} /> Новый документ</button></div>}
@@ -361,6 +415,8 @@ function App() {
       </div>
     </footer>
   </div>
+  {printText !== null && <article className="print-document export-document"><MarkdownContent text={printText} exportLinks /></article>}
+  </>
 }
 
 createRoot(document.getElementById('root')!).render(<App />)

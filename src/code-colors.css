@@ -1,0 +1,8 @@
+.hljs-keyword, .hljs-selector-tag, .hljs-literal { color: var(--code-keyword, #8250df); }
+.hljs-string, .hljs-regexp, .hljs-meta, .hljs-addition { color: var(--code-string, #116329); }
+.hljs-number, .hljs-symbol, .hljs-variable, .hljs-attr { color: var(--code-number, #0550ae); }
+.hljs-title, .hljs-built_in, .hljs-type, .hljs-name { color: var(--code-title, #953800); }
+.hljs-comment, .hljs-quote { color: var(--code-comment, #59636e); font-style: italic; }
+.hljs-deletion { color: var(--code-deletion, #a40e26); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: bold; }

@@ -1,6 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     ffi::OsString,
@@ -139,11 +139,7 @@ fn write_document(
             );
         }
     }
-    let parent = path.parent().ok_or("Не удалось определить папку файла.")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(file_error)?;
-    temporary.write_all(text.as_bytes()).map_err(file_error)?;
-    temporary.as_file().sync_all().map_err(file_error)?;
-    temporary.persist(&path).map_err(file_error)?;
+    write_text_file(&path, &text)?;
     let path = path.canonicalize().map_err(file_error)?;
     let name = path
         .file_name()
@@ -160,6 +156,144 @@ fn write_document(
         path: path_string,
         text,
     })
+}
+
+fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
+    let parent = path.parent().ok_or("Не удалось определить папку файла.")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(file_error)?;
+    temporary.write_all(text.as_bytes()).map_err(file_error)?;
+    temporary.as_file().sync_all().map_err(file_error)?;
+    temporary.persist(path).map_err(file_error)?;
+    Ok(())
+}
+
+fn export_destination(
+    app: &tauri::AppHandle,
+    name: String,
+    label: &str,
+    extension: &str,
+) -> Result<Option<PathBuf>, String> {
+    let Some(file) = app
+        .dialog()
+        .file()
+        .set_file_name(name)
+        .add_filter(label, &[extension])
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(file_error)?;
+    if path.extension().is_none() {
+        let path = path.with_extension(extension);
+        if path.exists() {
+            return Err(
+                "Файл уже существует. Выберите его в диалоге, чтобы подтвердить замену.".into(),
+            );
+        }
+        return Ok(Some(path));
+    }
+    if !path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+    {
+        return Err(format!("Выберите расширение .{extension}."));
+    }
+    Ok(Some(path))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TextFormat {
+    Html,
+    Txt,
+}
+
+#[tauri::command]
+async fn export_text(
+    app: tauri::AppHandle,
+    name: String,
+    text: String,
+    format: TextFormat,
+) -> Result<(), String> {
+    let (label, extension) = match format {
+        TextFormat::Html => ("HTML", "html"),
+        TextFormat::Txt => ("Текст", "txt"),
+    };
+    if let Some(path) = export_destination(&app, name, label, extension)? {
+        write_text_file(&path, &text)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn export_pdf(window: tauri::WebviewWindow, name: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use webview2_com::{
+            Microsoft::Web::WebView2::Win32::{ICoreWebView2Environment6, ICoreWebView2_7},
+            PrintToPdfCompletedHandler,
+        };
+        use windows::core::{Interface, PCWSTR};
+
+        let Some(path) = export_destination(window.app_handle(), name, "PDF", "pdf")? else {
+            return Ok(());
+        };
+        let parent = path.parent().ok_or("Не удалось определить папку файла.")?;
+        let temporary = tempfile::Builder::new()
+            .suffix(".pdf")
+            .tempfile_in(parent)
+            .map_err(file_error)?
+            .into_temp_path();
+        let wide_path: Vec<u16> = temporary.as_os_str().encode_wide().chain([0]).collect();
+        let (sender, mut receiver) = tauri::async_runtime::channel(1);
+        window
+            .with_webview(move |webview| {
+                let completion = sender.clone();
+                let callback =
+                    PrintToPdfCompletedHandler::create(Box::new(move |result, success| {
+                        let result = result.map_err(file_error).and_then(|()| {
+                            success
+                                .then_some(())
+                                .ok_or_else(|| "Не удалось сформировать PDF.".into())
+                        });
+                        let _ = completion.try_send(result);
+                        Ok(())
+                    }));
+                // WebView2 objects are accessed on the UI thread by with_webview.
+                let start = unsafe {
+                    (|| -> windows::core::Result<()> {
+                        let view = webview
+                            .controller()
+                            .CoreWebView2()?
+                            .cast::<ICoreWebView2_7>()?;
+                        let settings = webview
+                            .environment()
+                            .cast::<ICoreWebView2Environment6>()?
+                            .CreatePrintSettings()?;
+                        settings.SetShouldPrintHeaderAndFooter(false)?;
+                        settings.SetShouldPrintBackgrounds(true)?;
+                        view.PrintToPdf(PCWSTR(wide_path.as_ptr()), &settings, &callback)
+                    })()
+                };
+                if let Err(error) = start {
+                    let _ = sender.try_send(Err(file_error(error)));
+                }
+            })
+            .map_err(file_error)?;
+        receiver
+            .recv()
+            .await
+            .ok_or("Окно закрылось до завершения экспорта.")??;
+        temporary.persist(path).map_err(file_error)?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, name);
+        Err("Экспорт PDF доступен в настольном приложении Windows.".into())
+    }
 }
 
 #[tauri::command]
@@ -231,6 +365,8 @@ fn main() {
             take_open_requests,
             open_document,
             save_document,
+            export_text,
+            export_pdf,
             set_window_theme
         ])
         .run(tauri::generate_context!())

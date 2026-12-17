@@ -16,6 +16,12 @@
   --syntax-heading: #a5c9f8;
   --syntax-mark: #939fae;
   --syntax-code: #c3d4a5;
+  --code-keyword: #d3a6ed;
+  --code-string: #b9d39d;
+  --code-number: #96c1fc;
+  --code-title: #f2c38b;
+  --code-comment: #a7b29e;
+  --code-deletion: #ff9a9a;
   --mono: "Cascadia Mono", Consolas, monospace;
   font: 13px "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   color: var(--text);
@@ -39,6 +45,12 @@
   --syntax-heading: #225994;
   --syntax-mark: #5f7185;
   --syntax-code: #436025;
+  --code-keyword: #8250df;
+  --code-string: #116329;
+  --code-number: #0550ae;
+  --code-title: #953800;
+  --code-comment: #59636e;
+  --code-deletion: #a40e26;
 }
 
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
@@ -66,6 +78,22 @@ button svg { flex: none; }
 .modes { margin-left: auto; }
 .modes button[aria-pressed=true] { color: var(--accent); background: var(--selection); }
 .theme { border-radius: 0; }
+.export-menu { position: relative; }
+.export-menu summary { cursor: pointer; list-style: none; }
+.export-menu summary::-webkit-details-marker { display: none; }
+.export-menu[open] summary { background: var(--selection); color: var(--accent); }
+.export-options {
+  position: absolute; z-index: 5; right: 0; top: calc(100% + 4px); min-width: 170px;
+  padding: 4px; background: var(--chrome); border: 1px solid var(--line); border-radius: 4px;
+}
+.export-options button { display: block; width: 100%; padding: 6px 8px; text-align: left; white-space: nowrap; }
+.export-options button:hover:not(:disabled) { background: var(--hover); }
+.print-document { display: none; }
+@media print {
+  :root, body { color-scheme: light; background: white; }
+  #root:has(.print-document) .app { display: none; }
+  .print-document { display: block; }
+}
 
 .workbench { display: flex; flex: 1; min-height: 0; }
 .sidebar {
