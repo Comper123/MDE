@@ -1,11 +1,12 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
-    io::Write,
-    path::{Path, PathBuf},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
     sync::Mutex,
 };
 use tauri::{Emitter, Manager, State};
@@ -165,6 +166,115 @@ fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
     temporary.as_file().sync_all().map_err(file_error)?;
     temporary.persist(path).map_err(file_error)?;
     Ok(())
+}
+
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DOCUMENT_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+
+fn image_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("png", "image/png"))
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some(("jpg", "image/jpeg"))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(("gif", "image/gif"))
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some(("webp", "image/webp"))
+    } else {
+        None
+    }
+}
+
+fn document_directory(path: &str, files: &Files) -> Result<PathBuf, String> {
+    let path = Path::new(path);
+    if !files.opened.lock().map_err(file_error)?.contains(path) {
+        return Err("Сначала сохраните или откройте Markdown-файл.".into());
+    }
+    path.parent()
+        .map(Path::to_path_buf)
+        .ok_or("У документа нет папки.".into())
+}
+
+#[tauri::command]
+async fn attach_image(
+    path: String,
+    encoded: String,
+    files: State<'_, Files>,
+) -> Result<String, String> {
+    let directory = document_directory(&path, &files)?;
+    if encoded.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+        return Err("Размер изображения не должен превышать 8 МБ.".into());
+    }
+    let bytes = STANDARD.decode(encoded).map_err(file_error)?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("Размер изображения не должен превышать 8 МБ.".into());
+    }
+    let (extension, _) = image_format(&bytes).ok_or("Поддерживаются PNG, JPEG, GIF и WebP.")?;
+    let folder = directory.join("mde-images");
+    match std::fs::create_dir(&folder) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(file_error(error)),
+    }
+    let actual_folder = folder.canonicalize().map_err(file_error)?;
+    if actual_folder != folder {
+        return Err("Папка mde-images должна находиться рядом с документом.".into());
+    }
+    let mut image = tempfile::Builder::new()
+        .prefix("image-")
+        .rand_bytes(12)
+        .suffix(&format!(".{extension}"))
+        .tempfile_in(&actual_folder)
+        .map_err(file_error)?;
+    image.write_all(&bytes).map_err(file_error)?;
+    let (_, stored) = image.keep().map_err(file_error)?;
+    let name = stored
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Не удалось определить имя изображения.")?;
+    Ok(format!("mde-images/{name}"))
+}
+
+#[tauri::command]
+async fn read_document_images(
+    path: String,
+    sources: HashMap<String, String>,
+    files: State<'_, Files>,
+) -> Result<HashMap<String, String>, String> {
+    let directory = document_directory(&path, &files)?;
+    let mut images = HashMap::new();
+    let mut remaining = MAX_DOCUMENT_IMAGE_BYTES;
+    for (source, relative) in sources.into_iter().take(128) {
+        let relative = Path::new(&relative);
+        if !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        {
+            continue;
+        }
+        let Ok(resolved) = directory.join(relative).canonicalize() else {
+            continue;
+        };
+        if !resolved.starts_with(&directory) || !resolved.is_file() {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(resolved) else {
+            continue;
+        };
+        let limit = remaining.min(MAX_IMAGE_BYTES);
+        let mut bytes = Vec::new();
+        if file.take(limit as u64 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > limit {
+            continue;
+        }
+        if let Some((_, mime)) = image_format(&bytes) {
+            remaining -= bytes.len();
+            images.insert(
+                source,
+                format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+            );
+        }
+    }
+    Ok(images)
 }
 
 fn export_destination(
@@ -365,6 +475,8 @@ fn main() {
             take_open_requests,
             open_document,
             save_document,
+            attach_image,
+            read_document_images,
             export_text,
             export_pdf,
             set_window_theme

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
 import { Compartment, EditorState, Prec } from '@codemirror/state'
@@ -16,10 +16,12 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { confirm as nativeConfirm } from '@tauri-apps/plugin-dialog'
 import {
   AlignLeft, Bold, BookOpen, Code, Columns2, Download, FilePlus2, FileText, FolderOpen,
-  Heading1, Heading2, Heading3, Italic, Link2, List, ListChecks, ListOrdered,
+  Heading1, Heading2, Heading3, ImagePlus, Italic, Link2, List, ListChecks, ListOrdered,
   Minus, Moon, PanelLeft, Plus, Quote, Redo2, Save, SaveAll, SquareCode, Sun, Table2, Undo2, X,
 } from 'lucide-react'
 import { htmlDocument, MarkdownContent, plainText } from './markdown-content'
+import type { DocumentImages } from './markdown-content'
+import { alignPreview, documentStructure } from './markdown-navigation'
 import { bulletList, codeBlock, heading, insertLink, numberedList, quote, separator, table, taskList, wrapInline } from './markdown-actions'
 import './style.css'
 import './code-colors.css'
@@ -30,6 +32,8 @@ type Document = FileData & { id: string; saved: string }
 type Mode = 'edit' | 'split' | 'preview'
 type ExportFormat = 'html' | 'txt' | 'pdf'
 const desktop = isTauri()
+const imageTypes = 'image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp'
+const isImageFile = (file: File) => /^image\/(png|jpeg|gif|webp)$/i.test(file.type) || /\.(png|jpe?g|gif|webp)$/i.test(file.name)
 const welcome = [
   '# Быстрый старт',
   '',
@@ -82,14 +86,17 @@ const blockCommandGroups = [
   ],
 ] as const
 
-function Editor({ document, dark, editorStates, onChange }: {
+function Editor({ document, dark, editorStates, editors, onChange, onAttach }: {
   document: Document
   dark: boolean
   editorStates: Map<string, EditorState>
+  editors: Map<string, EditorView>
   onChange: (id: string, text: string) => void
+  onAttach: (document: Document, files: File[]) => void
 }) {
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
+  const imageInput = useRef<HTMLInputElement>(null)
   const [history, setHistory] = useState(0)
   const change = useRef(onChange)
   change.current = onChange
@@ -116,7 +123,12 @@ function Editor({ document, dark, editorStates, onChange }: {
       if (update.docChanged) change.current(document.id, update.state.sliceDoc())
     })) })
     view.current = instance
-    return () => { instance.destroy(); view.current = null }
+    editors.set(document.id, instance)
+    return () => {
+      editors.delete(document.id)
+      instance.destroy()
+      view.current = null
+    }
   }, [document.id])
   useEffect(() => {
     view.current?.dispatch({ effects: themeSlot.reconfigure(editorTheme(dark)) })
@@ -129,6 +141,11 @@ function Editor({ document, dark, editorStates, onChange }: {
   }
 
   return <>
+    <input hidden type="file" accept={imageTypes} multiple ref={imageInput} onChange={event => {
+      const files = Array.from(event.currentTarget.files ?? [])
+      event.currentTarget.value = ''
+      if (files.length) onAttach(document, files)
+    }} />
     <div className="format-bar pane-label" role="group" aria-label="Форматирование Markdown">
       <div className="format-group">
         <button className="icon" aria-label="Отменить" title="Отменить (Ctrl+Z)" disabled={!(history & 1)} onClick={() => run(undo)}><Undo2 size={15} /></button>
@@ -139,6 +156,7 @@ function Editor({ document, dark, editorStates, onChange }: {
         <button className="icon" aria-label="Курсив" title="Курсив (Ctrl+I)" onClick={() => run(italic)}><Italic size={15} /></button>
         <button className="icon" aria-label="Ссылка" title="Ссылка (Ctrl+K)" onClick={() => run(insertLink)}><Link2 size={15} /></button>
         <button className="icon" aria-label="Код в строке" title="Код в строке" onClick={() => run(inlineCode)}><Code size={15} /></button>
+        {desktop && <button className="icon" aria-label="Вставить изображение" title="Вставить изображение" onClick={() => imageInput.current?.click()}><ImagePlus size={15} /></button>}
       </div>
       {blockCommandGroups.map(group => (
         <div className="format-group" key={group[0][0]}>
@@ -150,7 +168,28 @@ function Editor({ document, dark, editorStates, onChange }: {
         </div>
       ))}
     </div>
-    <div className="editor-host" ref={host} />
+    <div className="editor-host" ref={host}
+      onPasteCapture={event => {
+        if (!desktop) return
+        const files = Array.from(event.clipboardData.files).filter(isImageFile)
+        if (!files.length) return
+        event.preventDefault()
+        event.stopPropagation()
+        onAttach(document, files)
+      }}
+      onDragOverCapture={event => {
+        if (desktop && event.dataTransfer.types.includes('Files')) event.preventDefault()
+      }}
+      onDropCapture={event => {
+        if (!desktop || !event.dataTransfer.types.includes('Files')) return
+        event.preventDefault()
+        event.stopPropagation()
+        const files = Array.from(event.dataTransfer.files).filter(isImageFile)
+        if (!files.length) return
+        const position = view.current?.posAtCoords({ x: event.clientX, y: event.clientY })
+        if (position != null) view.current?.dispatch({ selection: { anchor: position } })
+        onAttach(document, files)
+      }} />
   </>
 }
 
@@ -167,6 +206,29 @@ function download(name: string, contents: string, mime: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+function encodeImage(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).split(',', 2)[1] ?? '')
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(file)
+  })
+}
+
+async function loadImages(path: string | null, urls: string[]): Promise<DocumentImages> {
+  if (!desktop || !path || !urls.length) return {}
+  const sources = Object.fromEntries(urls.flatMap(url => {
+    try {
+      const relative = decodeURIComponent(url)
+      if (!relative || /[:?#\0]/.test(relative) || /^[\\/]/.test(relative)) return []
+      return [[url, relative]]
+    } catch {
+      return []
+    }
+  }))
+  return Object.keys(sources).length ? invoke('read_document_images', { path, sources }) : {}
+}
+
 function App() {
   const [documents, setDocuments] = useState([initial])
   const documentsRef = useRef(documents)
@@ -176,12 +238,19 @@ function App() {
   const [sidebar, setSidebar] = useState(true)
   const [error, showError] = useState('')
   const [exporting, setExporting] = useState(false)
-  const [printText, setPrintText] = useState<string | null>(null)
+  const [printData, setPrintData] = useState<{ text: string; images: DocumentImages } | null>(null)
+  const [loadedImages, setLoadedImages] = useState<{ key: string; images: DocumentImages }>({ key: '', images: {} })
   const exportMenu = useRef<HTMLDetailsElement>(null)
+  const preview = useRef<HTMLDivElement>(null)
   const saving = useRef(new Set<string>())
+  const attaching = useRef(new Set<string>())
   const editorStates = useRef(new Map<string, EditorState>())
+  const editors = useRef(new Map<string, EditorView>())
   const fileInput = useRef<HTMLInputElement>(null)
   const active = documents.find(document => document.id === selected) ?? documents[0]
+  const structure = useMemo(() => documentStructure(active?.text ?? ''), [active?.text])
+  const imageKey = JSON.stringify([active?.path ?? null, structure.sources])
+  const images = loadedImages.key === imageKey ? loadedImages.images : undefined
 
   function update(fn: (current: Document[]) => Document[]) {
     documentsRef.current = fn(documentsRef.current)
@@ -211,7 +280,7 @@ function App() {
   }
 
   async function save(document: Document, saveAs = false) {
-    if (saving.current.has(document.id)) return
+    if (saving.current.has(document.id) || attaching.current.has(document.id)) return
     saving.current.add(document.id)
     showError('')
     try {
@@ -238,8 +307,11 @@ function App() {
     const title = document.name.replace(/\.(?:md|markdown)$/i, '') || 'Документ'
     const name = `${title}.${format}`
     try {
+      const assets = format === 'txt' ? {} : await loadImages(document.path, documentStructure(document.text).sources)
       if (format === 'pdf') {
-        flushSync(() => setPrintText(document.text))
+        flushSync(() => setPrintData({ text: document.text, images: assets }))
+        const imageElements = window.document.querySelectorAll<HTMLImageElement>('.print-document img')
+        await Promise.allSettled(Array.from(imageElements, image => image.decode()))
         if (desktop) {
           await invoke('export_pdf', { name })
         } else {
@@ -248,22 +320,76 @@ function App() {
         return
       }
 
-      const text = format === 'html' ? htmlDocument(title, document.text) : plainText(document.text)
+      const text = format === 'html' ? htmlDocument(title, document.text, assets) : plainText(document.text)
       if (desktop) {
         await invoke('export_text', { name, text, format })
       } else {
         download(name, text, format === 'html' ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8')
       }
     } finally {
-      setPrintText(null)
+      setPrintData(null)
       setExporting(false)
     }
   }
 
+  async function attachImages(document: Document, files: File[]) {
+    if (saving.current.has(document.id) || attaching.current.has(document.id)) return
+    if (!document.path) throw new Error('Сначала сохраните Markdown-файл, затем вставьте изображение.')
+    const path = document.path
+    files.forEach(file => {
+      if (!isImageFile(file)) throw new Error('Поддерживаются PNG, JPEG, GIF и WebP.')
+      if (file.size > 8 * 1024 * 1024) throw new Error('Размер изображения не должен превышать 8 МБ.')
+    })
+    attaching.current.add(document.id)
+    const snippets: string[] = []
+    try {
+      showError('')
+      for (const file of files) {
+        const encoded = await encodeImage(file)
+        const relative = await invoke<string>('attach_image', { path, encoded })
+        const label = file.name.replace(/\.[^.]+$/, '').replace(/[\\\[\]]/g, '\\$&')
+        snippets.push(`![${label || 'Изображение'}](${relative})`)
+      }
+    } finally {
+      attaching.current.delete(document.id)
+      const editor = editors.current.get(document.id)
+      const state = editor?.state ?? editorStates.current.get(document.id)
+      if (state && snippets.length) {
+        const at = state.doc.lineAt(state.selection.main.to).to
+        const gap = state.lineBreak.repeat(2)
+        const prefix = at === 0 ? '' : gap
+        const content = prefix + snippets.join(gap) + state.lineBreak
+        const changes = state.changes({ from: at, insert: content })
+        const edit = { changes, selection: { anchor: changes.mapPos(at, 1) }, scrollIntoView: true, userEvent: 'input' }
+        if (editor) {
+          editor.dispatch(edit)
+          editor.focus()
+        } else {
+          const stateAfter = state.update(edit).state
+          editorStates.current.set(document.id, stateAfter)
+          update(current => current.map(item => item.id === document.id ? { ...item, text: stateAfter.sliceDoc() } : item))
+        }
+      }
+    }
+  }
+
+  function jumpToHeading(line: number) {
+    const editor = active && editors.current.get(active.id)
+    if (editor && mode !== 'preview') {
+      const from = editor.state.doc.line(Math.min(line, editor.state.doc.lines)).from
+      editor.dispatch({ selection: { anchor: from }, effects: EditorView.scrollIntoView(from, { y: 'start', yMargin: 10 }) })
+    }
+    const target = preview.current?.querySelector(`[data-outline-line="${line}"]`)
+    if (target && preview.current) {
+      const area = preview.current
+      area.scrollTop += target.getBoundingClientRect().top - area.getBoundingClientRect().top - 10
+    }
+  }
+
   async function close(document: Document) {
-    if (saving.current.has(document.id)) return
+    if (saving.current.has(document.id) || attaching.current.has(document.id)) return
     if (dirty(document) && !await ask(`Закрыть «${document.name}» без сохранения?`)) return
-    if (saving.current.has(document.id)) return
+    if (saving.current.has(document.id) || attaching.current.has(document.id)) return
     const current = documentsRef.current
     const index = current.findIndex(item => item.id === document.id)
     const remaining = current.filter(item => item.id !== document.id)
@@ -271,6 +397,35 @@ function App() {
     update(() => remaining)
     if (selected === document.id) select(remaining[Math.max(0, index - 1)]?.id ?? '')
   }
+
+  useEffect(() => {
+    let current = true
+    const [path, sources] = JSON.parse(imageKey) as [string | null, string[]]
+    void loadImages(path, sources).then(images => {
+      if (current) setLoadedImages({ key: imageKey, images })
+    }).catch(console.error)
+    return () => { current = false }
+  }, [imageKey])
+
+  useEffect(() => {
+    const editor = active && editors.current.get(active.id)
+    const area = preview.current
+    if (!editor || !area || mode !== 'split') return
+    let frame = 0
+    const synchronize = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        const top = editor.scrollDOM.getBoundingClientRect().top - editor.documentTop
+        const block = editor.lineBlockAtHeight(Math.max(0, top))
+        alignPreview(area, editor.state.doc.lineAt(block.from).number, editor.state.doc.lines)
+      })
+    }
+    editor.scrollDOM.addEventListener('scroll', synchronize, { passive: true })
+    return () => {
+      editor.scrollDOM.removeEventListener('scroll', synchronize)
+      cancelAnimationFrame(frame)
+    }
+  }, [active?.id, mode])
 
   useEffect(() => {
     if (!desktop) return
@@ -288,9 +443,9 @@ function App() {
     const appWindow = getCurrentWindow()
     let confirming = false
     const closing = appWindow.onCloseRequested(async event => {
-      if (!saving.current.size && !documentsRef.current.some(dirty)) return
+      if (!saving.current.size && !attaching.current.size && !documentsRef.current.some(dirty)) return
       event.preventDefault()
-      if (confirming || saving.current.size) return
+      if (confirming || saving.current.size || attaching.current.size) return
       confirming = true
       try {
         if (await ask('Закрыть MDE без сохранения изменений?')) await appWindow.destroy()
@@ -339,7 +494,11 @@ function App() {
     return () => window.removeEventListener('keydown', shortcut)
   })
 
-  return <><div className="app">
+  return <><div className="app" onDragOver={event => {
+    if (event.dataTransfer.types.includes('Files')) event.preventDefault()
+  }} onDrop={event => {
+    if (event.dataTransfer.types.includes('Files')) event.preventDefault()
+  }}>
     <input hidden ref={fileInput} type="file" accept=".md,.markdown" multiple onChange={event => {
       const files = Array.from(event.currentTarget.files ?? [])
       event.currentTarget.value = ''
@@ -379,10 +538,20 @@ function App() {
     <div className="workbench">
       {sidebar && <aside className="sidebar">
         <div className="files-label">Открытые документы</div>
-        <nav aria-label="Документы">
+        <nav className="document-list" aria-label="Документы">
           {documents.map(document => <button key={document.id} className={'file ' + (document.id === active?.id ? 'current' : '')}
             aria-current={document.id === active?.id ? 'true' : undefined} title={document.name} onClick={() => select(document.id)}><FileText size={15} /><span>{document.name}</span>{dirty(document) && <i aria-label="Есть изменения" />}</button>)}
         </nav>
+        {active && <div className="outline">
+          <div className="files-label">Оглавление</div>
+          {structure.headings.length ? <nav aria-label="Оглавление">
+            {structure.headings.map(({ level, line, title }) => (
+              <button type="button" className="outline-item" key={line} title={title}
+                style={{ paddingInlineStart: 12 + (level - 1) * 8 }}
+                onClick={() => jumpToHeading(line)}>{title}</button>
+            ))}
+          </nav> : <small className="outline-empty">Нет заголовков</small>}
+        </div>}
       </aside>}
       <main className="workspace">
       <div className="tabs" aria-label="Вкладки">
@@ -395,13 +564,14 @@ function App() {
       {error && <div role="alert" className="error"><span>{error}</span><button className="icon" aria-label="Закрыть сообщение" onClick={() => showError('')}><X size={16} /></button></div>}
       {active ? <div className={'panes ' + mode}>
         <section className="pane editor-pane" hidden={mode === 'preview'} aria-label="Редактор">
-          <Editor key={active.id} document={active} dark={dark} editorStates={editorStates.current} onChange={(id, text) =>
+          <Editor key={active.id} document={active} dark={dark} editorStates={editorStates.current} editors={editors.current}
+            onAttach={(document, files) => void attachImages(document, files).catch(report)} onChange={(id, text) =>
             update(current => current.map(document => document.id === id ? { ...document, text } : document))} />
         </section>
         {mode !== 'edit' && <section className="pane preview-pane" aria-label="Предпросмотр">
           <div className="pane-label"><BookOpen size={14} /> Предпросмотр</div>
-          <div className="preview-scroll"><article className="prose">
-            {active.text.trim() ? <MarkdownContent text={active.text} /> : <p className="placeholder">Начните писать, и здесь появится предпросмотр.</p>}
+          <div className="preview-scroll" key={active.id} ref={preview}><article className="prose">
+            {active.text.trim() ? <MarkdownContent text={active.text} images={images} preview /> : <p className="placeholder">Начните писать, и здесь появится предпросмотр.</p>}
           </article></div>
         </section>}
       </div> : <div className="empty"><FileText size={34} /><p>Нет открытых документов</p><button className="save" onClick={create}><FilePlus2 size={16} /> Новый документ</button></div>}
@@ -415,7 +585,7 @@ function App() {
       </div>
     </footer>
   </div>
-  {printText !== null && <article className="print-document export-document"><MarkdownContent text={printText} exportLinks /></article>}
+  {printData && <article className="print-document export-document"><MarkdownContent text={printData.text} images={printData.images} exportLinks /></article>}
   </>
 }
 

@@ -4,26 +4,33 @@ import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
 import codeStyles from './code-colors.css?raw'
 import exportStyles from './export.css?raw'
+import { markPreviewLines } from './markdown-navigation'
 
-export function MarkdownContent({ text, exportLinks = false, highlight = true }: {
+export type DocumentImages = Record<string, string>
+
+export function MarkdownContent({ text, exportLinks = false, highlight = true, images, preview = false }: {
   text: string
   exportLinks?: boolean
   highlight?: boolean
+  images?: DocumentImages
+  preview?: boolean
 }) {
   return <ReactMarkdown
     remarkPlugins={[remarkGfm]}
-    rehypePlugins={highlight ? [rehypeHighlight] : []}
+    rehypePlugins={[...(highlight ? [rehypeHighlight] : []), ...(preview ? [markPreviewLines] : [])]}
     skipHtml
     components={{
       a: ({ children, href }) => exportLinks && href
         ? <a href={href}>{children}</a>
         : <span className="markdown-link" title={href}>{children}</span>,
-      img: ({ alt }) => <span className="image-placeholder">{alt || 'Изображение'}</span>,
+      img: ({ alt, src, title }) => typeof src === 'string' && images && Object.hasOwn(images, src)
+        ? <img src={images[src]} alt={alt ?? ''} title={title} />
+        : <span className="image-placeholder">{alt || 'Изображение'}</span>,
     }}
   >{text}</ReactMarkdown>
 }
 
-export function htmlDocument(name: string, text: string) {
+export function htmlDocument(name: string, text: string, images: DocumentImages) {
   return '<!doctype html>\n' + renderToStaticMarkup(
     <html lang="ru">
       <head>
@@ -32,7 +39,7 @@ export function htmlDocument(name: string, text: string) {
         <title>{name}</title>
         <style>{codeStyles + exportStyles}</style>
       </head>
-      <body><article className="export-document"><MarkdownContent text={text} exportLinks /></article></body>
+      <body><article className="export-document"><MarkdownContent text={text} images={images} exportLinks /></article></body>
     </html>,
   )
 }

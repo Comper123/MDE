@@ -27,11 +27,13 @@
 .export-document td, .export-document th { border: 1px solid #d8dee4; padding: 5px 8px; }
 .export-document .task-list-item { list-style-type: none; }
 .export-document hr { border: 0; border-top: 1px solid #d8dee4; }
+.export-document img { max-width: 100%; height: auto; vertical-align: middle; }
 
 @page { size: A4; margin: 16mm; }
 @media print {
   .export-document { width: auto; max-width: none; margin: 0; padding: 0; font-size: 11pt; }
   .export-document h1, .export-document h2, .export-document h3 { break-after: avoid; }
   .export-document tr { break-inside: avoid; }
+  .export-document img { max-height: 240mm; object-fit: contain; break-inside: avoid; }
   .export-document pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
