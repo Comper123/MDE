@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
 import { Compartment, EditorState, Prec } from '@codemirror/state'
@@ -15,14 +15,15 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { confirm as nativeConfirm } from '@tauri-apps/plugin-dialog'
 import {
-  AlignLeft, Bold, BookOpen, Code, Columns2, Download, FilePlus2, FileText, FolderOpen,
+  AlignLeft, Bold, BookOpen, Check, Code, Columns2, Download, FilePlus2, FileText, FolderOpen,
   Heading1, Heading2, Heading3, ImagePlus, Italic, Link2, List, ListChecks, ListOrdered,
-  Minus, Moon, PanelLeft, Plus, Quote, Redo2, Save, SaveAll, SquareCode, Sun, Table2, Undo2, X,
+  Minus, Palette, PanelLeft, Plus, Quote, Redo2, Save, SaveAll, SquareCode, Table2, Undo2, X,
 } from 'lucide-react'
 import { htmlDocument, MarkdownContent, plainText } from './markdown-content'
 import type { DocumentImages } from './markdown-content'
 import { alignPreview, documentStructure } from './markdown-navigation'
 import { bulletList, codeBlock, heading, insertLink, numberedList, quote, separator, table, taskList, wrapInline } from './markdown-actions'
+import { readTheme, themes, themeIds, themeStorageKey } from './themes'
 import './style.css'
 import './code-colors.css'
 import './export.css'
@@ -234,7 +235,8 @@ function App() {
   const documentsRef = useRef(documents)
   const [selected, select] = useState(initial.id)
   const [mode, setMode] = useState<Mode>('split')
-  const [dark, setDark] = useState(() => localStorage.getItem('mde-theme') !== 'light')
+  const [theme, setTheme] = useState(readTheme)
+  const { dark } = themes[theme]
   const [sidebar, setSidebar] = useState(true)
   const [error, showError] = useState('')
   const [exporting, setExporting] = useState(false)
@@ -459,11 +461,13 @@ function App() {
     }
   }, [])
 
+  useLayoutEffect(() => {
+    localStorage.setItem(themeStorageKey, theme)
+    window.document.documentElement.dataset.theme = theme
+  }, [theme])
+
   useEffect(() => {
-    const theme = dark ? 'dark' : 'light'
-    localStorage.setItem('mde-theme', theme)
     const root = window.document.documentElement
-    root.dataset.theme = theme
     if (!desktop) return
 
     const forcedColors = window.matchMedia('(forced-colors: active)')
@@ -476,7 +480,7 @@ function App() {
     syncWindowTheme()
     forcedColors.addEventListener('change', syncWindowTheme)
     return () => forcedColors.removeEventListener('change', syncWindowTheme)
-  }, [dark])
+  }, [theme, dark])
 
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
@@ -520,20 +524,43 @@ function App() {
       <div className="toolbar-group">
         <button className="action" aria-label="Сохранить" disabled={!active} title="Сохранить (Ctrl+S)" onClick={() => active && void save(active).catch(report)}><Save size={16} /><span>Сохранить</span></button>
         <button className="icon" aria-label="Сохранить как" disabled={!active} title="Сохранить как (Ctrl+Shift+S)" onClick={() => active && void save(active, true).catch(report)}><SaveAll size={16} /></button>
-        {active && <details ref={exportMenu} className="export-menu" onKeyDown={event => {
+        {active && <details ref={exportMenu} className="toolbar-menu" onKeyDown={event => {
           if (event.key === 'Escape' && event.currentTarget.open) {
             event.currentTarget.open = false
             event.currentTarget.querySelector('summary')?.focus()
           }
         }}>
           <summary className="icon" title="Экспорт документа" aria-label="Экспорт документа"><Download size={16} /></summary>
-          <div className="export-options">
+          <div className="toolbar-options">
             {([['html', 'Веб-страница (.html)'], ['txt', 'Обычный текст (.txt)'], ['pdf', 'Документ PDF (.pdf)']] as const).map(([format, label]) =>
               <button type="button" key={format} disabled={exporting} onClick={() => void exportDocument(active, format).catch(report)}>{label}</button>)}
           </div>
         </details>}
       </div>
-      <button className="icon theme" aria-label={dark ? 'Светлая тема' : 'Тёмная тема'} title={dark ? 'Светлая тема' : 'Тёмная тема'} onClick={() => setDark(!dark)}>{dark ? <Sun size={16} /> : <Moon size={16} />}</button>
+      <details className="toolbar-menu theme-menu" onBlur={event => {
+        if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
+      }} onKeyDown={event => {
+        if (event.key === 'Escape' && event.currentTarget.open) {
+          event.currentTarget.open = false
+          event.currentTarget.querySelector('summary')?.focus()
+        }
+      }}>
+        <summary className="icon" aria-label="Тема оформления" title={`Тема оформления — ${themes[theme].label}`}><Palette size={16} /></summary>
+        <div className="toolbar-options theme-options" role="group" aria-label="Цветовые темы">
+          {themeIds.map(id => <button key={id} type="button" aria-pressed={theme === id} onClick={event => {
+            setTheme(id)
+            const menu = event.currentTarget.closest('details')
+            if (menu) {
+              menu.open = false
+              menu.querySelector('summary')?.focus()
+            }
+          }}>
+            <span className="theme-swatch" data-theme={id} aria-hidden="true"><i /></span>
+            <span className="theme-label">{themes[id].label}</span>
+            {theme === id && <Check size={14} aria-hidden="true" />}
+          </button>)}
+        </div>
+      </details>
     </header>
     <div className="workbench">
       {sidebar && <aside className="sidebar">
