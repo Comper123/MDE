@@ -17,19 +17,20 @@ import { confirm as nativeConfirm } from '@tauri-apps/plugin-dialog'
 import {
   AlignLeft, Bold, BookOpen, Check, Code, Columns2, Download, FilePlus2, FileText, FolderOpen,
   Heading1, Heading2, Heading3, ImagePlus, Italic, Link2, List, ListChecks, ListOrdered,
-  Minus, Palette, PanelLeft, Plus, Quote, Redo2, Save, SaveAll, SquareCode, Table2, Undo2, X,
+  Minus, Palette, PanelLeft, Plus, Quote, Redo2, Save, SaveAll, Search, SquareCode, Table2, Undo2, X,
 } from 'lucide-react'
 import { htmlDocument, MarkdownContent, plainText } from './markdown-content'
 import type { DocumentImages } from './markdown-content'
 import { alignPreview, documentStructure } from './markdown-navigation'
 import { bulletList, codeBlock, heading, insertLink, numberedList, quote, separator, table, taskList, wrapInline } from './markdown-actions'
 import { readTheme, themes, themeIds, themeStorageKey } from './themes'
+import { QuickOpen } from './quick-open'
+import { restoreDocuments } from './workspace'
+import type { Document, FileData, RecentFile, RestoredWorkspace, WorkspaceSnapshot } from './workspace'
 import './style.css'
 import './code-colors.css'
 import './export.css'
 
-type FileData = { name: string; path: string | null; text: string }
-type Document = FileData & { id: string; saved: string }
 type Mode = 'edit' | 'split' | 'preview'
 type ExportFormat = 'html' | 'txt' | 'pdf'
 const desktop = isTauri()
@@ -87,12 +88,13 @@ const blockCommandGroups = [
   ],
 ] as const
 
-function Editor({ document, dark, editorStates, editors, onChange, onAttach }: {
+function Editor({ document, dark, editorStates, editors, onChange, onCursor, onAttach }: {
   document: Document
   dark: boolean
   editorStates: Map<string, EditorState>
   editors: Map<string, EditorView>
   onChange: (id: string, text: string) => void
+  onCursor: () => void
   onAttach: (document: Document, files: File[]) => void
 }) {
   const host = useRef<HTMLDivElement>(null)
@@ -102,7 +104,8 @@ function Editor({ document, dark, editorStates, editors, onChange, onAttach }: {
   const change = useRef(onChange)
   change.current = onChange
   useEffect(() => {
-    const state = editorStates.get(document.id) ?? EditorState.create({
+    const stored = editorStates.get(document.id)
+    const state = stored ?? EditorState.create({
       doc: document.text,
       extensions: [
         EditorState.lineSeparator.of(document.text.includes('\r\n') ? '\r\n' : '\n'),
@@ -122,7 +125,15 @@ function Editor({ document, dark, editorStates, editors, onChange, onAttach }: {
       editorStates.set(document.id, update.state)
       setHistory(Number(undoDepth(update.state) > 0) + 2 * Number(redoDepth(update.state) > 0))
       if (update.docChanged) change.current(document.id, update.state.sliceDoc())
+      if (update.selectionSet) onCursor()
     })) })
+    const cursor = Math.min(stored?.selection.main.head ?? document.cursor ?? 0, state.doc.length)
+    if (cursor) {
+      instance.dispatch({
+        selection: stored ? undefined : { anchor: cursor },
+        effects: EditorView.scrollIntoView(cursor, { y: 'center' }),
+      })
+    }
     view.current = instance
     editors.set(document.id, instance)
     return () => {
@@ -231,9 +242,13 @@ async function loadImages(path: string | null, urls: string[]): Promise<Document
 }
 
 function App() {
+  const [ready, setReady] = useState(!desktop)
   const [documents, setDocuments] = useState([initial])
   const documentsRef = useRef(documents)
   const [selected, select] = useState(initial.id)
+  const [recent, setRecent] = useState<RecentFile[]>([])
+  const recentRef = useRef<RecentFile[]>([])
+  const [quickOpen, setQuickOpen] = useState(false)
   const [mode, setMode] = useState<Mode>('split')
   const [theme, setTheme] = useState(readTheme)
   const { dark } = themes[theme]
@@ -249,10 +264,41 @@ function App() {
   const editorStates = useRef(new Map<string, EditorState>())
   const editors = useRef(new Map<string, EditorView>())
   const fileInput = useRef<HTMLInputElement>(null)
+  const persistenceEnabled = useRef(false)
+  const sessionTimer = useRef<number | undefined>(undefined)
+  const writing = useRef<Promise<void>>(Promise.resolve())
+  const flushSession = useRef<() => Promise<void>>(async () => {})
   const active = documents.find(document => document.id === selected) ?? documents[0]
   const structure = useMemo(() => documentStructure(active?.text ?? ''), [active?.text])
   const imageKey = JSON.stringify([active?.path ?? null, structure.sources])
   const images = loadedImages.key === imageKey ? loadedImages.images : undefined
+
+  flushSession.current = async () => {
+    window.clearTimeout(sessionTimer.current)
+    sessionTimer.current = undefined
+    if (!persistenceEnabled.current) return
+    const current = documentsRef.current
+    const snapshot: WorkspaceSnapshot = {
+      version: 1,
+      active: current.find(document => document.id === selected)?.id ?? current[0]?.id ?? null,
+      recent: recentRef.current,
+      tabs: current.map(document => ({
+        id: document.id, name: document.name, path: document.path,
+        cursor: editorStates.current.get(document.id)?.selection.main.head ?? document.cursor ?? 0,
+        draft: !document.path || dirty(document) ? { text: document.text, base: document.saved } : null,
+      })),
+    }
+    const pending = writing.current.catch(() => {}).then(() => invoke<void>('store_workspace', { snapshot }))
+    writing.current = pending
+    await pending
+  }
+
+  function scheduleSession() {
+    if (!persistenceEnabled.current || sessionTimer.current !== undefined) return
+    sessionTimer.current = window.setTimeout(() => {
+      void flushSession.current().catch(reason => showError(`Не удалось сохранить сессию: ${reason}`))
+    }, 350)
+  }
 
   function update(fn: (current: Document[]) => Document[]) {
     documentsRef.current = fn(documentsRef.current)
@@ -260,11 +306,18 @@ function App() {
   }
 
   function add(file: FileData) {
+    remember(file)
     const existing = file.path && documentsRef.current.find(document => document.path === file.path)
     if (existing) { select(existing.id); return }
     const id = crypto.randomUUID()
     update(current => [...current, { ...file, id, saved: file.text }])
     select(id)
+  }
+
+  function remember(file: FileData) {
+    if (!file.path) return
+    recentRef.current = [{ path: file.path, name: file.name }, ...recentRef.current.filter(item => item.path !== file.path)].slice(0, 30)
+    setRecent(recentRef.current)
   }
 
   function create() {
@@ -281,8 +334,18 @@ function App() {
     if (file) add(file)
   }
 
+  async function openQuickItem(item: { id?: string; path: string | null }) {
+    setQuickOpen(false)
+    if (item.id) {
+      select(item.id)
+      return
+    }
+    if (item.path) add(await invoke<FileData>('open_recent_document', { path: item.path }))
+  }
+
   async function save(document: Document, saveAs = false) {
     if (saving.current.has(document.id) || attaching.current.has(document.id)) return
+    if (document.recovery && !saveAs) throw new Error('Выберите версию файла перед сохранением.')
     saving.current.add(document.id)
     showError('')
     try {
@@ -291,8 +354,9 @@ function App() {
           name: document.name, path: saveAs ? null : document.path, text: document.text, original: document.saved,
         })
         if (file) {
+          remember(file)
           update(current => current.map(item => item.id === document.id
-            ? { ...item, name: file.name, path: file.path, saved: file.text } : item))
+            ? { ...item, name: file.name, path: file.path, saved: file.text, recovery: undefined } : item))
         }
       } else {
         download(document.name, document.text, 'text/markdown;charset=utf-8')
@@ -300,6 +364,24 @@ function App() {
     } finally {
       saving.current.delete(document.id)
     }
+  }
+
+  function resolveRecovery(document: Document, keepDraft: boolean) {
+    if (!document.recovery) return
+    const disk = document.recovery
+    const diskTab: Document = { ...disk, id: crypto.randomUUID(), saved: disk.text }
+    const draftTab: Document = {
+      ...document,
+      name: document.name.replace(/\.(?:md|markdown)$/iu, '') + ' (черновик).md',
+      path: null,
+      saved: document.saved,
+      recovery: undefined,
+    }
+    update(current => current.flatMap(item => item.id !== document.id
+      ? [item]
+      : keepDraft ? [diskTab, draftTab] : [diskTab]))
+    if (!keepDraft) editorStates.current.delete(document.id)
+    select(keepDraft ? draftTab.id : diskTab.id)
   }
 
   async function exportDocument(document: Document, format: ExportFormat) {
@@ -427,12 +509,37 @@ function App() {
       editor.scrollDOM.removeEventListener('scroll', synchronize)
       cancelAnimationFrame(frame)
     }
-  }, [active?.id, mode])
+  }, [active?.id, mode, ready])
+
+  useEffect(() => {
+    scheduleSession()
+  }, [documents, selected, recent, ready])
 
   useEffect(() => {
     if (!desktop) return
     let stopped = false
+    let loading = true
+    const restored = invoke<RestoredWorkspace | null>('load_workspace').then(workspace => {
+      if (stopped) return
+      if (workspace) {
+        const { documents, unavailable } = restoreDocuments(workspace)
+        update(() => documents)
+        recentRef.current = workspace.snapshot.recent
+        setRecent(recentRef.current)
+        select(workspace.snapshot.active ?? '')
+        if (unavailable.length) showError(`Файлы недоступны: ${unavailable.join(', ')}. Доступные черновики восстановлены.`)
+      }
+      persistenceEnabled.current = true
+    }).catch(reason => {
+      if (!stopped) showError(`Не удалось загрузить сессию: ${reason}`)
+    }).finally(() => {
+      loading = false
+      if (!stopped) setReady(true)
+    })
+
     const drain = async () => {
+      await restored
+      if (stopped) return
       const results = await invoke<Array<{ Ok: FileData } | { Err: string }>>('take_open_requests')
       if (stopped) return
       for (const result of results) {
@@ -443,16 +550,23 @@ function App() {
     const events = listen('open-documents', () => { void drain().catch(report) })
     void events.then(drain).catch(report)
     const appWindow = getCurrentWindow()
-    let confirming = false
+    let closingWindow = false
     const closing = appWindow.onCloseRequested(async event => {
-      if (!saving.current.size && !attaching.current.size && !documentsRef.current.some(dirty)) return
       event.preventDefault()
-      if (confirming || saving.current.size || attaching.current.size) return
-      confirming = true
+      if (closingWindow || loading || saving.current.size || attaching.current.size) return
+      closingWindow = true
       try {
-        if (await ask('Закрыть MDE без сохранения изменений?')) await appWindow.destroy()
+        try {
+          if (!persistenceEnabled.current) throw new Error('Восстановление сессии недоступно.')
+          await flushSession.current()
+        } catch (reason) {
+          report(reason)
+          if (documentsRef.current.some(dirty) &&
+              !await ask('Не удалось сохранить черновики. Закрыть MDE?')) return
+        }
+        await appWindow.destroy()
       } catch (reason) { report(reason) }
-      finally { confirming = false }
+      finally { closingWindow = false }
     })
     return () => {
       stopped = true
@@ -484,7 +598,13 @@ function App() {
 
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
-      if ((!event.ctrlKey && !event.metaKey) || event.altKey) return
+      if (!ready || (!event.ctrlKey && !event.metaKey) || event.altKey) return
+      if (event.key.toLowerCase() === 'p' && !event.shiftKey) {
+        event.preventDefault()
+        setQuickOpen(open => !open)
+        return
+      }
+      if (quickOpen) return
       switch (event.key.toLowerCase()) {
         case 'o': event.preventDefault(); void open().catch(report); break
         case 'n': event.preventDefault(); create(); break
@@ -494,9 +614,11 @@ function App() {
           break
       }
     }
-    window.addEventListener('keydown', shortcut)
-    return () => window.removeEventListener('keydown', shortcut)
+    window.addEventListener('keydown', shortcut, true)
+    return () => window.removeEventListener('keydown', shortcut, true)
   })
+
+  if (!ready) return <div className="app"><div className="empty" role="status">Открываем сессию…</div></div>
 
   return <><div className="app" onDragOver={event => {
     if (event.dataTransfer.types.includes('Files')) event.preventDefault()
@@ -515,6 +637,7 @@ function App() {
       <div className="toolbar-group">
         <button className="icon" title="Боковая панель" aria-label="Показать или скрыть документы" aria-expanded={sidebar} onClick={() => setSidebar(!sidebar)}><PanelLeft size={16} /></button>
         <button className="action" aria-label="Открыть файл" title="Открыть файл (Ctrl+O)" onClick={() => void open().catch(report)}><FolderOpen size={16} /><span>Открыть</span></button>
+        <button className="icon" aria-label="Быстрое открытие" title="Быстрое открытие (Ctrl+P)" onClick={() => setQuickOpen(true)}><Search size={16} /></button>
         <button className="icon" aria-label="Новый документ" title="Новый документ (Ctrl+N)" onClick={create}><FilePlus2 size={16} /></button>
       </div>
       <div className="modes toolbar-group" role="group" aria-label="Режим просмотра">
@@ -589,9 +712,19 @@ function App() {
         <button className="icon add" title="Новая вкладка" aria-label="Новая вкладка" onClick={create}><Plus size={16} /></button>
       </div>
       {error && <div role="alert" className="error"><span>{error}</span><button className="icon" aria-label="Закрыть сообщение" onClick={() => showError('')}><X size={16} /></button></div>}
+      {active?.recovery && <div className="recovery-banner" role="region" aria-label="Восстановление черновика">
+        <span>Файл изменился на диске. В редакторе открыт восстановленный черновик.</span>
+        <div>
+          <button type="button" className="action" onClick={() => resolveRecovery(active, true)}>Открыть обе версии</button>
+          <button type="button" className="action" onClick={() => void ask('Отбросить восстановленный черновик?').then(confirmed => {
+            if (confirmed) resolveRecovery(active, false)
+          }).catch(report)}>Использовать версию с диска</button>
+        </div>
+      </div>}
       {active ? <div className={'panes ' + mode}>
         <section className="pane editor-pane" hidden={mode === 'preview'} aria-label="Редактор">
           <Editor key={active.id} document={active} dark={dark} editorStates={editorStates.current} editors={editors.current}
+            onCursor={scheduleSession}
             onAttach={(document, files) => void attachImages(document, files).catch(report)} onChange={(id, text) =>
             update(current => current.map(document => document.id === id ? { ...document, text } : document))} />
         </section>
@@ -611,6 +744,10 @@ function App() {
         <span>UTF-8</span><span>Markdown</span>
       </div>
     </footer>
+    {quickOpen && <QuickOpen documents={documents} recent={recent}
+      onChoose={item => void openQuickItem(item).catch(report)}
+      onBrowse={() => { setQuickOpen(false); void open().catch(report) }}
+      onDismiss={() => setQuickOpen(false)} />}
   </div>
   {printData && <article className="print-document export-document"><MarkdownContent text={printData.text} images={printData.images} exportLinks /></article>}
   </>

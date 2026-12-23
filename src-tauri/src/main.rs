@@ -12,10 +12,13 @@ use std::{
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
+mod workspace;
+
 #[derive(Default)]
 struct Files {
     pending: Mutex<Vec<PathBuf>>,
     opened: Mutex<HashSet<PathBuf>>,
+    recent: Mutex<HashSet<PathBuf>>,
 }
 
 #[derive(Serialize)]
@@ -475,6 +478,9 @@ fn main() {
             take_open_requests,
             open_document,
             save_document,
+            workspace::load_workspace,
+            workspace::store_workspace,
+            workspace::open_recent_document,
             attach_image,
             read_document_images,
             export_text,
